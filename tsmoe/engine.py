@@ -320,6 +320,7 @@ def model_config_from_checkpoint(raw):
     cfg.setdefault("surd_score_bias", 0.0)
     cfg.setdefault("tsb_gate_mode", "off")
     cfg.setdefault("surd_attn_gate", "off")
+    cfg.setdefault("score_path", "moe")
     cfg.setdefault("eval_debug_scorer", "off")
     return ModelConfig(**cfg)
 
@@ -825,13 +826,23 @@ class Cache:
         """True when prepare used ``--candidate-radius random``."""
         return self.candidate_construction.get("method") == "random_pool"
 
-    def candidate_pools(self, data):
+    def candidate_pools(self, data, *, use_cache: bool = True):
         """Same multi-source / random / full-catalog pools for train and evaluate.
 
         In-catalog ground-truth targets are always present (verified inside
         ``pools_for_split``); val/test ranking never drops the true next POI.
+
+        Memoizes by ``id(data)`` so per-epoch ``evaluate()`` does not rebuild
+        O(N·V) haversine pools (large-city wall-clock win).
         """
-        return pools_for_split(
+        cache_map = getattr(self, "_candidate_pools_memo", None)
+        if cache_map is None:
+            cache_map = {}
+            self._candidate_pools_memo = cache_map
+        key = id(data)
+        if use_cache and key in cache_map:
+            return cache_map[key]
+        pools = pools_for_split(
             data, self.poi_coords, self.radius_km, len(self.pois),
             popular_radius_km=self.popular_radius_km,
             popularity=self.popularity,
@@ -841,6 +852,9 @@ class Cache:
             random_negatives_seed=self.random_negatives_seed,
             random_only=self.uses_random_pools(),
         )
+        if use_cache:
+            cache_map[key] = pools
+        return pools
 
     def pool_size_stats(self, data):
         """Min/max/mean/median candidate counts for one split (scoring definition)."""
@@ -884,6 +898,67 @@ def device_batch(data, indices, device, labels=True, history_max_length=None):
     return {s: x.to(device) for s, x in history.items()}, valid.to(device), target
 
 
+class _IndexBatchPrefetcher:
+    """Overlap next ``device_batch`` prep with current GPU step (num_workers≥1).
+
+    Uses one background thread (not a full DataLoader) so causal chronological
+    train still sees batches in order; workers>1 only enable prefetch depth=1.
+    """
+
+    def __init__(self, batches, data, device, *, history_max_length=None,
+                 num_workers: int = 0, labels: bool = True):
+        self._batches = list(batches)
+        self._data = data
+        self._device = device
+        self._hist_cap = history_max_length
+        self._labels = labels
+        self._i = 0
+        self._prefetch = int(num_workers or 0) > 0
+        self._next = None
+        self._thread = None
+        if self._prefetch and self._batches:
+            self._launch()
+
+    def __iter__(self):
+        return self
+
+    def __len__(self):
+        return len(self._batches)
+
+    def _load(self, idx):
+        return device_batch(
+            self._data, idx, self._device,
+            labels=self._labels, history_max_length=self._hist_cap)
+
+    def _launch(self):
+        import threading
+
+        idx = self._batches[self._i]
+
+        def _work():
+            self._next = (idx, self._load(idx))
+
+        self._thread = threading.Thread(target=_work, daemon=True)
+        self._thread.start()
+
+    def __next__(self):
+        if self._i >= len(self._batches):
+            raise StopIteration
+        if self._prefetch:
+            if self._thread is not None:
+                self._thread.join()
+            idx, batch = self._next
+            self._i += 1
+            self._next = None
+            self._thread = None
+            if self._i < len(self._batches):
+                self._launch()
+            return idx, batch
+        idx = self._batches[self._i]
+        self._i += 1
+        return idx, self._load(idx)
+
+
 def candidates(targets, size, negatives, rng, pools=None):
     """Uniform or spatial negative sampling. Returns (rows, labels) for tests; train uses mask too."""
     rows, labels, _mask = sample_candidates(targets, size, negatives, rng, pools=pools)
@@ -892,7 +967,7 @@ def candidates(targets, size, negatives, rng, pools=None):
 
 def all_scores(model, table, encoded, valid, size, chunk, count_ctx=None,
                score_temperature=1.0):
-    """Keep only scalar scores on the CPU across chunks. Encode the batch history once."""
+    """Score full catalog in chunks; stay on-device until the final CPU handoff."""
     parts = []
     temp = float(score_temperature or 1.0)
     for start in range(0, size, chunk):
@@ -904,19 +979,23 @@ def all_scores(model, table, encoded, valid, size, chunk, count_ctx=None,
             encoded, valid, rows, prior, confidence,
             count_ctx=slice_count_ctx(count_ctx, start, end),
             surd_specific=lookup_surd_specific(table, rows, model.cfg))
-        part = scored["score"].cpu()
+        part = scored["score"]
         if abs(temp - 1.0) > 1e-12:
             part = part / temp
         parts.append(part)
     scores = torch.cat(parts, 1)
     if not torch.isfinite(scores).all():
         raise FloatingPointError("nonfinite full-catalog scores")
-    return scores
+    return scores.cpu()
 
 
 def score_pools(model, table, encoded, valid, pools, chunk, count_ctx=None,
                 score_temperature=1.0):
-    """Score variable-size candidate pools; pad with mask (shared train/eval path)."""
+    """Score variable-size candidate pools; pad with mask (shared train/eval path).
+
+    Keeps chunk scores on-device and syncs to CPU once — large full-pool win vs
+    per-chunk ``.cpu()``.
+    """
     width = max(int(pool.numel()) for pool in pools)
     rows = torch.zeros(len(pools), width, dtype=torch.long, device=valid.device)
     mask = torch.zeros(len(pools), width, dtype=torch.bool, device=valid.device)
@@ -937,16 +1016,16 @@ def score_pools(model, table, encoded, valid, pools, chunk, count_ctx=None,
             encoded, valid, chunk_rows, prior, confidence, candidate_mask=chunk_mask,
             count_ctx=slice_count_ctx(count_ctx, start, end),
             surd_specific=lookup_surd_specific(table, safe, model.cfg))
-        part = scored["score"].cpu()
+        part = scored["score"]
         if abs(temp - 1.0) > 1e-12:
             part = part / temp
-        part = part.masked_fill(~chunk_mask.cpu(), float("-inf"))
+        part = part.masked_fill(~chunk_mask, float("-inf"))
         parts.append(part)
     scores = torch.cat(parts, 1)
     finite = torch.isfinite(scores) | torch.isneginf(scores)
     if not finite.all():
         raise FloatingPointError("nonfinite candidate-pool scores")
-    return scores, rows.cpu(), mask.cpu()
+    return scores.cpu(), rows.cpu(), mask.cpu()
 
 
 def ranks_in_pools(pool_scores, pool_rows, pool_mask, targets):
@@ -1460,7 +1539,7 @@ def evaluate(model, table, data, cache, batch_size, chunk, cat_frequency=None, d
              tta_seed=0, candidate_spatial_prior="off", candidate_prior_top_m=0,
              candidate_prior_gravity_beta=1.0, mc_dropout=0, mc_keep_train_dropout=False,
              history_max_length=0, final_negatives=0, final_candidates=0,
-             final_extra_random=-1, final_candidates_seed=0):
+             final_extra_random=-1, final_candidates_seed=0, num_workers=0):
     """Rank samples; with ``count_tables``, walk chronologically (score then update).
 
     Optional eval-only Acc levers: TTA (#36), Gaussian+feature calib (#34),
@@ -1538,19 +1617,34 @@ def evaluate(model, table, data, cache, batch_size, chunk, cat_frequency=None, d
                 f"NOTE: natural GT coverage {cov:.4f} < 0.98 — Acc@1 is shortlist "
                 "Acc (GT force-included; not full-pool comparable)",
                 flush=True)
-    from .eval_debug_scorers import debug_scorer_active, score_pools_debug
+    from .eval_debug_scorers import (
+        debug_scorer_active, resolve_fast_score_mode, score_pools_debug,
+    )
 
     debug_mode = debug_scorer_active(model.cfg)
-    if debug_mode:
-        print(
-            f"eval_debug_scorer={model.cfg.eval_debug_scorer} "
-            "(fast path: no Transformer/MoE score; Acc not meaningful)",
-            flush=True,
+    fast_mode = resolve_fast_score_mode(model.cfg)
+    if debug_mode and fast_mode is not None:
+        via = (
+            f"eval_debug_scorer={model.cfg.eval_debug_scorer}"
+            if str(getattr(model.cfg, "eval_debug_scorer", "off") or "off").lower()
+            in ("mean_pool_dot", "user_poi_dot")
+            else f"score_path={model.cfg.score_path}"
         )
+        note = (
+            "eval-only wall-clock; Acc not meaningful"
+            if str(getattr(model.cfg, "eval_debug_scorer", "off") or "off").lower()
+            in ("mean_pool_dot", "user_poi_dot")
+            else "train+eval fast structure; full-pool Acc is for this path"
+        )
+        print(f"{via} ({note})", flush=True)
     use_counts = count_tables is not None and model.cfg.causal_counts and not debug_mode
     use_side = needs_side_features(model.cfg) and not debug_mode
     chronological = use_counts or (use_side and model.cfg.user_pref == "on")
-    user_vocab = cache.user_vocab() if debug_mode and model.cfg.eval_debug_scorer == "user_poi_dot" else None
+    user_vocab = (
+        cache.user_vocab()
+        if debug_mode and fast_mode == "user_poi_dot"
+        else None
+    )
     score_temp = float(score_temperature or 1.0)
     tta_modes = tuple(tta_modes or ())
     fuse = str(tta_fuse or "mean").lower()
@@ -1568,10 +1662,10 @@ def evaluate(model, table, data, cache, batch_size, chunk, cat_frequency=None, d
     def _score_one(h_view, valid_view, count_ctx, batch_pools, batch_idx=None):
         if debug_mode:
             if cache.uses_full_catalog_pools():
-                raise ValueError("eval_debug_scorer requires constructed candidate pools")
+                raise ValueError("fast score path requires constructed candidate pools")
             pool_scores, pool_rows, pool_mask = score_pools_debug(
                 model, h_view, valid_view, batch_pools, chunk,
-                mode=model.cfg.eval_debug_scorer,
+                mode=fast_mode,
                 data=data,
                 batch_indices=batch_idx if batch_idx is not None else torch.arange(len(batch_pools)),
                 user_vocab=user_vocab,
@@ -1608,10 +1702,12 @@ def evaluate(model, table, data, cache, batch_size, chunk, cat_frequency=None, d
         return acc
 
     hist_cap = int(history_max_length or 0) or None
-    for idx in tqdm(batches, desc=desc, leave=False, dynamic_ncols=True):
+    prefetch_n = int(num_workers or 0)
+    loader = _IndexBatchPrefetcher(
+        batches, data, device, history_max_length=hist_cap, num_workers=prefetch_n)
+    for idx, (h, valid, target) in tqdm(
+            loader, desc=desc, leave=False, dynamic_ncols=True, total=len(batches)):
         check_interrupt()
-        h, valid, target = device_batch(
-            data, idx, device, history_max_length=hist_cap)
         count_ctx = None
         if use_counts or use_side:
             seq_len = int(valid.shape[1])
@@ -2066,11 +2162,23 @@ def train(args):
                 f"(val+test; GT always force-included)",
                 flush=True,
             )
+        _tp = _fast_report.get("throughput") or {}
+        if _tp:
+            print(
+                f"large_city_fast throughput "
+                f"chunk={getattr(args, 'chunk', None)} "
+                f"eval_batch_size={getattr(args, 'eval_batch_size', None)} "
+                f"batch_size={getattr(args, 'batch_size', None)} "
+                f"num_workers={getattr(args, 'num_workers', 0)} "
+                f"(final lock Acc still full constructed test)",
+                flush=True,
+            )
     elif _fast_report.get("requested"):
         print(
             f"large_city_fast skipped city={_city_name} reason={_fast_report.get('skipped')}",
             flush=True,
         )
+    score_path = str(getattr(args, "score_path", "moe") or "moe").lower()
     cfg = ModelConfig(args.dim, args.heads, args.layers, args.dropout, args.top_k,
                       args.temperature, args.lambda_prior, use_surd=not args.no_surd,
                       router_mode=args.router_mode, hybrid_lambda=args.hybrid_lambda,
@@ -2126,7 +2234,14 @@ def train(args):
                       surd_bias_gate=surd_bias_gate,
                       surd_score_bias=surd_score_bias,
                       tsb_gate_mode=tsb_gate_mode,
-                      surd_attn_gate=surd_attn_gate)
+                      surd_attn_gate=surd_attn_gate,
+                      score_path=score_path)
+    if score_path != "moe":
+        print(
+            f"score_path={score_path} "
+            "(cheap train+eval structure; full-pool Acc is for this path)",
+            flush=True,
+        )
     device = select_device(args.device)
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed)
@@ -2238,6 +2353,8 @@ def train(args):
     settings["causal_counts"] = cfg.causal_counts
     settings["transition_attn"] = cfg.transition_attn
     settings["large_city_fast"] = getattr(args, "large_city_fast", "off")
+    settings["score_path"] = getattr(cfg, "score_path", "moe")
+    settings["num_workers"] = int(getattr(args, "num_workers", 0) or 0)
     settings["checkpoint_on_climb_pb"] = "on" if climb_pb_only else "off"
     if _climb_lock is not None:
         settings["climb_lock_acc"] = float(_climb_lock)
@@ -2534,10 +2651,13 @@ def train(args):
                 f"min_history_length={min_hist} removed every train sample")
         steps = list(order.split(args.batch_size))
         _train_t0 = time.perf_counter()
-        for idx in tqdm(steps, desc=f"train ep{epoch}", leave=False, dynamic_ncols=True):
+        _num_workers = int(getattr(args, "num_workers", 0) or 0)
+        train_loader = _IndexBatchPrefetcher(
+            steps, data, device, history_max_length=hist_cap, num_workers=_num_workers)
+        for idx, (h, valid, target) in tqdm(
+                train_loader, desc=f"train ep{epoch}", leave=False,
+                dynamic_ncols=True, total=len(steps)):
             check_interrupt()
-            h, valid, target = device_batch(
-                data, idx, device, history_max_length=hist_cap)
             batch_pools = [train_pools[i] for i in idx.tolist()]
             if final_neg > 0 or int(getattr(args, "final_candidates", 0) or 0) > 0:
                 rows, positive, cand_mask = sample_final_candidates(
@@ -2667,9 +2787,10 @@ def train(args):
         _val_pool_kw = val_pool_shrink_kwargs(args, _climb_city)
         _test_pool_kw = test_pool_shrink_kwargs(args, _climb_city)
         _val_t0 = time.perf_counter()
+        _nw = int(getattr(args, "num_workers", 0) or 0)
         metrics = evaluate(model, final, val, cache, args.eval_batch_size, args.chunk,
                            category_frequency, desc=f"val ep{epoch}", count_tables=val_tables,
-                           **_val_pool_kw)
+                           num_workers=_nw, **_val_pool_kw)
         val_s = time.perf_counter() - _val_t0
         row = metrics["all_targets"]
         record = dict(epoch=epoch, loss=loss_sum / len(data["end"]),
@@ -2691,7 +2812,7 @@ def train(args):
             epoch_test = evaluate(
                 model, final, test, cache, args.eval_batch_size, args.chunk,
                 category_frequency, desc=f"test ep{epoch}", count_tables=epoch_test_tables,
-                **_test_pool_kw)
+                num_workers=_nw, **_test_pool_kw)
             test_s = time.perf_counter() - _test_t0
             record["test"] = epoch_test
             results_epoch["test"] = primary_metric_snapshot(epoch_test)
@@ -2830,6 +2951,7 @@ def train(args):
             args.chunk, category_frequency,
             desc="eval test full" if _ledger_full else "eval test",
             count_tables=test_tables,
+            num_workers=int(getattr(args, "num_workers", 0) or 0),
             **_final_test_kw)
         final_test_s = time.perf_counter() - _final_test_t0
         final_test_timing = {
@@ -3031,7 +3153,8 @@ def evaluate_cli(args):
         history_max_length=hist_cap or pool_kw.get("history_max_length", 0),
         final_negatives=final_neg,
         final_candidates=0 if final_neg > 0 else int(getattr(args, "final_candidates", 0) or 0),
-        final_extra_random=final_extra, final_candidates_seed=final_seed)
+        final_extra_random=final_extra, final_candidates_seed=final_seed,
+        num_workers=int(getattr(args, "num_workers", 0) or 0))
     payload = build_eval_payload(args, cache, metrics, device,
                                  checkpoint_path=args.checkpoint, checkpoint=checkpoint)
     payload["candidate_pool_stats"] = pool_stats.get(args.split)

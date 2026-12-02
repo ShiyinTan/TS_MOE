@@ -28,6 +28,8 @@ SURD_BIAS_GATE_MODES = ("off", "unique_p", "smi_p", "smi_pc", "u_mass", "confide
 # How the gate modulates transition-score-bias / transition-attn λ.
 # off = unchanged; mul = term·g; residual = term·(1+g) (SURD amplifies).
 SURD_GATE_APPLY_MODES = ("off", "mul", "residual")
+# Candidate scoring path: full MoE (default) or cheap structure options.
+SCORE_PATH_MODES = ("moe", "mean_pool_dot", "user_poi_dot")
 
 
 def compute_surd_bias_gate(mode, prior26, confidence, specific15=None):
@@ -183,7 +185,9 @@ class ModelConfig:
     tsb_gate_mode: str = "off"
     # How gate modulates transition-attn λ in bias mode (broadcast over history).
     surd_attn_gate: str = "off"
-    # Eval-only fast scorers for wall-clock experiments (see tsmoe/eval_debug_scorers.py).
+    # Train+eval scoring path (moe default). Cheap paths skip Transformer/MoE.
+    score_path: str = "moe"  # moe | mean_pool_dot | user_poi_dot
+    # Eval-only fast scorers for wall-clock experiments (overrides score_path at eval).
     eval_debug_scorer: str = "off"  # off | mean_pool_dot | user_poi_dot
 
     def __post_init__(self):
@@ -197,6 +201,10 @@ class ModelConfig:
             raise ValueError("hybrid_lambda must be nonnegative")
         if self.transition_attn not in TRANSITION_ATTN_MODES:
             raise ValueError(f"transition_attn must be one of {TRANSITION_ATTN_MODES}")
+        if self.score_path not in SCORE_PATH_MODES:
+            raise ValueError(f"score_path must be one of {SCORE_PATH_MODES}")
+        if self.score_path == "user_poi_dot" and self.user_id_emb != "on":
+            raise ValueError("score_path=user_poi_dot requires user_id_emb=on")
         if self.eval_debug_scorer not in ("off", "mean_pool_dot", "user_poi_dot"):
             raise ValueError("eval_debug_scorer must be off|mean_pool_dot|user_poi_dot")
         if self.eval_debug_scorer == "user_poi_dot" and self.user_id_emb != "on":
@@ -1171,12 +1179,53 @@ class TSMoE(nn.Module):
     def forward(self, history, valid, rows, prior, confidence, **kwargs):
         count_ctx = kwargs.pop("count_ctx", None)
         surd_specific = kwargs.pop("surd_specific", None)
+        candidate_mask = kwargs.pop("candidate_mask", None)
         # Catalog rows for history tips (token−2); used by history-hit / recency biases.
         if count_ctx is not None and "P" in history:
             count_ctx = dict(count_ctx)
             count_ctx["hist_poi_rows"] = history["P"].to(valid.device) - 2
+        path = str(getattr(self.cfg, "score_path", "moe") or "moe").lower()
+        if path in ("mean_pool_dot", "user_poi_dot"):
+            from .eval_debug_scorers import score_fast
+
+            mask = (
+                torch.ones_like(rows, dtype=torch.bool)
+                if candidate_mask is None else candidate_mask
+            )
+            user_tokens = None
+            if path == "user_poi_dot":
+                if count_ctx is None or "user_token" not in count_ctx:
+                    raise ValueError(
+                        "score_path=user_poi_dot requires user_token in count_ctx "
+                        "(enable user_id_emb + side features)")
+                user_tokens = count_ctx["user_token"].to(valid.device).long()
+            score = score_fast(
+                self, history, valid, rows, mask,
+                mode=path, user_tokens=user_tokens,
+            )
+            score = score.masked_fill(~mask, -torch.inf)
+            # Objective-compatible payload; confidence=0 zeroes SURD aux/balance.
+            b, m = score.shape
+            zero_bm = score.new_zeros(b, m)
+            log_pi = score.new_zeros(b, m, 15)
+            top = torch.zeros(b, m, self.cfg.top_k, dtype=torch.long, device=score.device)
+            return {
+                "score": score,
+                "log_pi": log_pi,
+                "top": top,
+                "weights": score.new_zeros(b, m, self.cfg.top_k),
+                "gate_logits": zero_bm,
+                "gate": zero_bm,
+                "mass": score.new_zeros(b, m, 15),
+                "alpha": zero_bm,
+                "confidence": zero_bm,
+                "mask": mask,
+                "router_mode": "fast_score",
+                "surd_gate": None,
+            }
         encoded = self.encode(history, valid, count_ctx)
         result = self.score(encoded, valid, rows, prior, confidence,
+                            candidate_mask=candidate_mask,
                             count_ctx=count_ctx, surd_specific=surd_specific, **kwargs)
         result["cat_aux_logits"] = self.cat_aux_logits(encoded, valid)
         return result

@@ -507,6 +507,81 @@ class TestDesign(unittest.TestCase):
         args.test_prior_top_m = 1024
         self.assertEqual(resolve_test_prior_top_m(args, "bandung"), 1024)
 
+    def test_large_city_fast_throughput_defaults(self):
+        from types import SimpleNamespace
+        from tsmoe.city_scale import apply_large_city_fast
+
+        args = SimpleNamespace(
+            large_city_fast="on",
+            dim=256, heads=8, layers=2,
+            chunk=128, eval_batch_size=16, batch_size=32, num_workers=0,
+            final_negatives=63, final_candidates=0, final_extra_random=-1,
+            candidate_spatial_prior="off", candidate_prior_top_m=0,
+            test_prior_top_m=None, test_spatial_prior="auto",
+            candidate_prior_gravity_beta=1.0,
+        )
+        locals_map = {
+            "transition_attn": "gate",
+            "candidate_context_time": "last_slot",
+            "session_summary": "on",
+        }
+        report = apply_large_city_fast(args, city="bandung", locals_map=locals_map)
+        self.assertTrue(report["applied"])
+        self.assertEqual(args.chunk, 512)
+        self.assertEqual(args.eval_batch_size, 64)
+        self.assertEqual(args.batch_size, 48)
+        self.assertEqual(args.num_workers, 4)
+        self.assertEqual(locals_map["transition_attn"], "bias")
+        # Explicit YAML values must win over throughput defaults.
+        args2 = SimpleNamespace(
+            large_city_fast="on",
+            dim=128, heads=4, layers=2,
+            chunk=1024, eval_batch_size=32, batch_size=48, num_workers=2,
+            final_negatives=0, final_candidates=0, final_extra_random=-1,
+            candidate_spatial_prior="off", candidate_prior_top_m=0,
+            test_prior_top_m=None, test_spatial_prior="auto",
+            candidate_prior_gravity_beta=1.0,
+        )
+        report2 = apply_large_city_fast(
+            args2, city="bandung",
+            locals_map={"transition_attn": "bias",
+                        "candidate_context_time": "off",
+                        "session_summary": "off"})
+        self.assertEqual(args2.chunk, 1024)
+        self.assertEqual(args2.eval_batch_size, 32)
+        self.assertEqual(args2.num_workers, 2)
+        self.assertNotIn("chunk", report2.get("throughput") or {})
+
+    def test_score_path_mean_pool_forward_and_objective(self):
+        from tsmoe.data import L_DIM, T_DIM
+        from tsmoe.model import ModelConfig, TSMoE, objective
+
+        torch.manual_seed(0)
+        cfg = ModelConfig(
+            dim=8, heads=2, layers=1, dropout=0.0,
+            score_path="mean_pool_dot", causal_counts=False,
+            candidate_context="off",
+        )
+        model = TSMoE(20, 4, 8, cfg)
+        history = {
+            "P": torch.tensor([[2, 3, 4, 0]]),
+            "C": torch.tensor([[2, 2, 3, 0]]),
+            "T": torch.zeros(1, 4, T_DIM),
+            "L": torch.zeros(1, 4, L_DIM),
+        }
+        valid = torch.tensor([[True, True, True, False]])
+        rows = torch.tensor([[0, 1, 2, 5]])
+        mask = torch.ones_like(rows, dtype=torch.bool)
+        prior = torch.zeros(1, 4, 26)
+        prior[..., 0] = 1.0
+        conf = torch.ones(1, 4)
+        out = model(history, valid, rows, prior, conf, candidate_mask=mask)
+        self.assertEqual(out["score"].shape, (1, 4))
+        self.assertTrue(torch.isfinite(out["score"]).all())
+        loss, _terms = objective(out, torch.tensor([1]))
+        self.assertTrue(torch.isfinite(loss))
+        loss.backward()
+
     def test_history_max_length_and_min_filter(self):
         from tsmoe.data import L_DIM, T_DIM, filter_indices_min_history, make_batch
         data = {

@@ -1,0 +1,15 @@
+# Bandung · cheap structure: user×POI dot (requires user_id_emb).
+# Train+val 63+GT; per-epoch test mix top-512; final lock = full constructed.
+extends: ./climb_peak_soft010_f63.yaml
+recipe_id: speed_user_poi_dot_f63
+out: runs/bandung/speed_user_poi_dot_f63
+description: "Bandung speed structure · score_path=user_poi_dot · f63 full-test lock"
+score_path: user_poi_dot
+user_id_emb: "on"
+no_causal_counts: true
+session_summary: "off"
+candidate_context: "off"
+transition_score_bias: 0
+jump_length_bias: 0
+pmi_score_bias: 0
+soft_target_beta: 0

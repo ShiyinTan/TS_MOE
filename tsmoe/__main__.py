@@ -452,9 +452,23 @@ def main(argv=None):
     t.add_argument(
         "--large-city-fast", choices=ON_OFF, default="off",
         help="when on *and* city is Bandung-or-larger: shrink model structure "
-             "(dim128/heads4, transition-attn=bias, no last_slot/session). "
+             "(dim128/heads4, transition-attn=bias, no last_slot/session) and "
+             "bump default chunk/eval_batch/batch/num_workers for throughput. "
              "With --final-negatives, also defaults per-epoch test to mix "
-             "top-M=512 (see --test-prior-top-m). No-op on small cities.")
+             "top-M=512 (see --test-prior-top-m). Final lock Acc still uses "
+             "full constructed test when final_test_full_pool=on/auto. "
+             "No-op on small cities.")
+    t.add_argument(
+        "--score-path", choices=("moe", "mean_pool_dot", "user_poi_dot"),
+        default="moe",
+        help="candidate scoring path for train+eval: moe (default TS-MoE); "
+             "mean_pool_dot = masked mean history P-embed · POI (no attn/MoE); "
+             "user_poi_dot = user_emb · POI (requires --user-id-emb on). "
+             "Full constructed test Acc is valid for the chosen path.")
+    t.add_argument(
+        "--num-workers", type=int, default=0,
+        help="prefetch next batch while GPU scores (0=off; large_city_fast "
+             "defaults to 4 on Bandung-or-larger when left at 0)")
     t.add_argument(
         "--candidate-spatial-prior", type=str, default="off",
         choices=("off", "geo", "gravity", "radiation", "mix"),
@@ -641,6 +655,10 @@ def main(argv=None):
         parser.add_argument("--chunk", type=positive, default=128, help="catalog candidates per evaluation chunk")
         if parser != x:
             parser.add_argument("--eval-batch-size", type=positive, default=16)
+            if parser is e:
+                parser.add_argument(
+                    "--num-workers", type=int, default=0,
+                    help="prefetch next eval batch (0=off)")
     for parser in (p, a, t, e, x, r):
         parser.add_argument("--threads", type=positive, default=2, help="PyTorch CPU threads")
     # --config is consumed by expand_config_argv; suppress leftover if present

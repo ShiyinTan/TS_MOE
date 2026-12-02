@@ -1,0 +1,17 @@
+# Bandung · cheap structure option: mean_pool_dot (no Transformer/MoE).
+# Train+val 63+GT; per-epoch test mix top-512; final lock = full constructed.
+# Acc@1 is for this score_path (STHGCN-comparable pool, different model).
+extends: ./climb_peak_soft010_f63.yaml
+recipe_id: speed_mean_pool_dot_f63
+out: runs/bandung/speed_mean_pool_dot_f63
+description: "Bandung speed structure · score_path=mean_pool_dot · f63 full-test lock"
+score_path: mean_pool_dot
+no_causal_counts: true
+user_id_emb: "off"
+session_summary: "off"
+candidate_context: "off"
+# Soft/tsb/jump priors need causal or candidate_context — keep CE+BPR only.
+transition_score_bias: 0
+jump_length_bias: 0
+pmi_score_bias: 0
+soft_target_beta: 0

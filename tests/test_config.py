@@ -46,6 +46,10 @@ class ConfigTests(unittest.TestCase):
             ModelConfig(eval_debug_scorer="bogus")
         with self.assertRaises(ValueError):
             ModelConfig(eval_debug_scorer="user_poi_dot", user_id_emb="off")
+        path = ModelConfig(score_path="mean_pool_dot")
+        self.assertEqual(path.score_path, "mean_pool_dot")
+        with self.assertRaises(ValueError):
+            ModelConfig(score_path="user_poi_dot", user_id_emb="off")
 
     def test_config_to_flags_and_cli_override(self):
         argv = expand_config_argv([

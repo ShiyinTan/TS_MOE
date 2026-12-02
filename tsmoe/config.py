@@ -19,10 +19,11 @@ META_KEYS = frozenset({
 # (evaluate has no --seed; geo/revisit here are optional eval-time overrides.)
 EVAL_CONFIG_KEYS = frozenset({
     "cache", "device", "chunk", "eval_batch_size", "threads",
-    "score_temperature", "geo_score_bias", "revisit_score_bias",
+    "num_workers", "score_temperature", "geo_score_bias", "revisit_score_bias",
     "history_max_length", "final_negatives", "final_candidates",
     "final_extra_random", "final_candidates_seed",
     "candidate_spatial_prior", "candidate_prior_top_m",
+    "eval_debug_scorer", "score_path",
 })
 
 # argparse store_true / BooleanOptionalAction destinations that become bare flags

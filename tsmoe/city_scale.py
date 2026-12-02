@@ -39,6 +39,22 @@ FAST_EVAL_POOL: dict[str, Any] = {
     "candidate_prior_top_m": 512,
 }
 
+# Throughput knobs for Bandung-or-larger when large_city_fast=on.
+# Only applied when the CLI/YAML value still equals the argparse default
+# (explicit configs win). Does **not** shrink the final lock Acc pool.
+ARGPARSE_THROUGHPUT_DEFAULTS: dict[str, int] = {
+    "chunk": 128,
+    "eval_batch_size": 16,
+    "batch_size": 32,
+    "num_workers": 0,
+}
+FAST_THROUGHPUT: dict[str, int] = {
+    "chunk": 512,
+    "eval_batch_size": 64,
+    "batch_size": 48,
+    "num_workers": 4,
+}
+
 
 def is_large_city(city: str | None) -> bool:
     return bool(city) and str(city).strip().lower() in LARGE_CITIES
@@ -174,11 +190,28 @@ def apply_large_city_fast(
             "candidate_prior_top_m": top_m,
         }
 
+    # Throughput: bump chunk / eval_batch / batch / workers when still at defaults.
+    # Never changes final_test_full_pool / lock Acc protocol.
+    throughput: dict[str, Any] = {}
+    for key, new in FAST_THROUGHPUT.items():
+        if not hasattr(args, key):
+            continue
+        old = getattr(args, key)
+        default = ARGPARSE_THROUGHPUT_DEFAULTS.get(key)
+        if default is not None and int(old) != int(default):
+            continue  # explicit YAML/CLI value wins
+        before[key] = old
+        if int(old) != int(new):
+            setattr(args, key, int(new))
+            after[key] = int(new)
+            throughput[key] = int(new)
+
     report["applied"] = True
     report["before"] = before
     report["after"] = {**before, **after}
     report["changes"] = after
     report["eval_pool"] = eval_pool
+    report["throughput"] = throughput
     # Back-compat alias used by older log lines.
     report["val_pool"] = eval_pool
     return report
