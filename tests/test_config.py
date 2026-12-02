@@ -37,6 +37,16 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg["dim"], 128)
         self.assertEqual(cfg["out"], "runs/shanghai/base")
 
+    def test_eval_debug_scorer_model_config(self):
+        from tsmoe.model import ModelConfig
+
+        ok = ModelConfig(eval_debug_scorer="mean_pool_dot")
+        self.assertEqual(ok.eval_debug_scorer, "mean_pool_dot")
+        with self.assertRaises(ValueError):
+            ModelConfig(eval_debug_scorer="bogus")
+        with self.assertRaises(ValueError):
+            ModelConfig(eval_debug_scorer="user_poi_dot", user_id_emb="off")
+
     def test_config_to_flags_and_cli_override(self):
         argv = expand_config_argv([
             "train", "--config", str(ROOT / "configs/tokyo/win.yaml"),

@@ -320,6 +320,7 @@ def model_config_from_checkpoint(raw):
     cfg.setdefault("surd_score_bias", 0.0)
     cfg.setdefault("tsb_gate_mode", "off")
     cfg.setdefault("surd_attn_gate", "off")
+    cfg.setdefault("eval_debug_scorer", "off")
     return ModelConfig(**cfg)
 
 
@@ -1537,9 +1538,19 @@ def evaluate(model, table, data, cache, batch_size, chunk, cat_frequency=None, d
                 f"NOTE: natural GT coverage {cov:.4f} < 0.98 — Acc@1 is shortlist "
                 "Acc (GT force-included; not full-pool comparable)",
                 flush=True)
-    use_counts = count_tables is not None and model.cfg.causal_counts
-    use_side = needs_side_features(model.cfg)
+    from .eval_debug_scorers import debug_scorer_active, score_pools_debug
+
+    debug_mode = debug_scorer_active(model.cfg)
+    if debug_mode:
+        print(
+            f"eval_debug_scorer={model.cfg.eval_debug_scorer} "
+            "(fast path: no Transformer/MoE score; Acc not meaningful)",
+            flush=True,
+        )
+    use_counts = count_tables is not None and model.cfg.causal_counts and not debug_mode
+    use_side = needs_side_features(model.cfg) and not debug_mode
     chronological = use_counts or (use_side and model.cfg.user_pref == "on")
+    user_vocab = cache.user_vocab() if debug_mode and model.cfg.eval_debug_scorer == "user_poi_dot" else None
     score_temp = float(score_temperature or 1.0)
     tta_modes = tuple(tta_modes or ())
     fuse = str(tta_fuse or "mean").lower()
@@ -1554,7 +1565,19 @@ def evaluate(model, table, data, cache, batch_size, chunk, cat_frequency=None, d
         batches = list(torch.arange(len(data["end"])).split(batch_size))
         rank_by_index = None
 
-    def _score_one(h_view, valid_view, count_ctx, batch_pools):
+    def _score_one(h_view, valid_view, count_ctx, batch_pools, batch_idx=None):
+        if debug_mode:
+            if cache.uses_full_catalog_pools():
+                raise ValueError("eval_debug_scorer requires constructed candidate pools")
+            pool_scores, pool_rows, pool_mask = score_pools_debug(
+                model, h_view, valid_view, batch_pools, chunk,
+                mode=model.cfg.eval_debug_scorer,
+                data=data,
+                batch_indices=batch_idx if batch_idx is not None else torch.arange(len(batch_pools)),
+                user_vocab=user_vocab,
+                score_temperature=score_temp,
+            )
+            return pool_scores, pool_rows, pool_mask
         encoded = model.encode(h_view, valid_view, count_ctx)
         if cache.uses_full_catalog_pools():
             return all_scores(
@@ -1615,7 +1638,7 @@ def evaluate(model, table, data, cache, batch_size, chunk, cat_frequency=None, d
             model.train()  # enable dropout for MC samples (#46)
             for _ in range(mc_n):
                 scores_i, pool_rows_i, pool_mask_i = _score_one(
-                    h, valid, count_ctx, batch_pools)
+                    h, valid, count_ctx, batch_pools, batch_idx=idx)
                 score_list.append(scores_i)
                 if pool_rows_i is not None:
                     pool_rows, pool_mask = pool_rows_i, pool_mask_i
@@ -1627,7 +1650,7 @@ def evaluate(model, table, data, cache, batch_size, chunk, cat_frequency=None, d
         else:
             for h_view, v_view in views:
                 scores_i, pool_rows_i, pool_mask_i = _score_one(
-                    h_view, v_view, count_ctx, batch_pools)
+                    h_view, v_view, count_ctx, batch_pools, batch_idx=idx)
                 score_list.append(scores_i)
                 if pool_rows_i is not None:
                     pool_rows, pool_mask = pool_rows_i, pool_mask_i
@@ -2939,6 +2962,11 @@ def evaluate_cli(args):
     cache, model, table, checkpoint = load_model(args)
     device = table.routing_prior.device
     cfg = apply_eval_bias_overrides(model, args)
+    cli_debug = getattr(args, "eval_debug_scorer", None)
+    if cli_debug and str(cli_debug).lower() not in ("", "off", "none"):
+        object.__setattr__(model.cfg, "eval_debug_scorer", str(cli_debug).lower())
+        cfg = model.cfg
+        print(f"eval_debug_scorer CLI override → {cfg.eval_debug_scorer}", flush=True)
     training = cache.split("train")
     category_frequency = Counter(training["C"].tolist())
     data = cache.split(args.split)

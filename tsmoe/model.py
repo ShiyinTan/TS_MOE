@@ -183,6 +183,8 @@ class ModelConfig:
     tsb_gate_mode: str = "off"
     # How gate modulates transition-attn λ in bias mode (broadcast over history).
     surd_attn_gate: str = "off"
+    # Eval-only fast scorers for wall-clock experiments (see tsmoe/eval_debug_scorers.py).
+    eval_debug_scorer: str = "off"  # off | mean_pool_dot | user_poi_dot
 
     def __post_init__(self):
         if self.dim < 1 or self.heads < 1 or self.dim % self.heads or self.layers < 1:
@@ -195,6 +197,10 @@ class ModelConfig:
             raise ValueError("hybrid_lambda must be nonnegative")
         if self.transition_attn not in TRANSITION_ATTN_MODES:
             raise ValueError(f"transition_attn must be one of {TRANSITION_ATTN_MODES}")
+        if self.eval_debug_scorer not in ("off", "mean_pool_dot", "user_poi_dot"):
+            raise ValueError("eval_debug_scorer must be off|mean_pool_dot|user_poi_dot")
+        if self.eval_debug_scorer == "user_poi_dot" and self.user_id_emb != "on":
+            raise ValueError("eval_debug_scorer=user_poi_dot requires user_id_emb=on")
         if self.transition_lambda < 0:
             raise ValueError("transition_lambda must be nonnegative")
         if self.transition_score_bias < 0:

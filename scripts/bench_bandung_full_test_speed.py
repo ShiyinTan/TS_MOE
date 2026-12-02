@@ -47,7 +47,8 @@ BATCHES = (32, 64)
 
 # Named structure presets (random weights; full-pool test only).
 STRUCT_PRESETS: dict[str, dict] = {
-    "lcf_bias": dict(
+  # Reference TS-MoE (full encode + MoE score; causal tables on).
+    "tsmoe_lcf_bias": dict(
         dim=128,
         heads=4,
         layers=2,
@@ -55,24 +56,35 @@ STRUCT_PRESETS: dict[str, dict] = {
         session_summary="off",
         candidate_context="on",
         candidate_context_time="off",
+        causal_counts=True,
+        eval_debug_scorer="off",
     ),
-    "lcf_gate": dict(
+    "tsmoe_lcf_gate": dict(
         dim=128,
         heads=4,
         layers=2,
         transition_attn="gate",
         session_summary="off",
         candidate_context="on",
-        candidate_context_time="off",
+        causal_counts=True,
+        eval_debug_scorer="off",
     ),
-    "win_gate": dict(
-        dim=256,
-        heads=8,
+    # Debug: mean-pool history → dot POI (no attention / MoE).
+    "dbg_mean_pool_dot": dict(
+        dim=128,
+        heads=4,
         layers=2,
-        transition_attn="gate",
-        session_summary="on",
-        candidate_context="on",
-        candidate_context_time="last_slot",
+        causal_counts=False,
+        eval_debug_scorer="mean_pool_dot",
+    ),
+    # Debug: user_emb · poi_emb.
+    "dbg_user_poi_dot": dict(
+        dim=128,
+        heads=4,
+        layers=2,
+        causal_counts=False,
+        user_id_emb="on",
+        eval_debug_scorer="user_poi_dot",
     ),
 }
 
@@ -86,6 +98,7 @@ def _base_cfg() -> ModelConfig:
 
 
 def build_ckpt(cache: Cache, device: torch.device, preset: dict, seed: int) -> Path:
+    """Random-init checkpoint per structure preset (skipped if file exists)."""
     CKPT_DIR.mkdir(parents=True, exist_ok=True)
     label = preset.get("_label", "unknown")
     path = CKPT_DIR / f"rand_{label}_s{seed}.pt"
@@ -95,7 +108,7 @@ def build_ckpt(cache: Cache, device: torch.device, preset: dict, seed: int) -> P
     cfg = replace(_base_cfg(), **{k: v for k, v in preset.items() if not k.startswith("_")})
     model = cache.model(cfg).to(device)
     training = cache.split("train")
-    tables = replay_train_tables(cache, cfg, training)
+    tables = replay_train_tables(cache, cfg, training) if cfg.causal_counts else None
     payload = dict(
         cache_id=cache.id,
         config=asdict(cfg),
@@ -177,6 +190,7 @@ def run_one(
     )
     row = {
         "struct": out_dir.parts[-2].replace("struct_", ""),
+        "eval_debug_scorer": getattr(cfg, "eval_debug_scorer", "off"),
         "transition_attn": cfg.transition_attn,
         "dim": cfg.dim,
         "session_summary": cfg.session_summary,
@@ -206,12 +220,12 @@ def write_reports(rows: list[dict], *, status: str) -> None:
         "",
         "Goal: wall-clock of **full constructed** test split (Acc irrelevant).",
         "",
-        "| struct | attn | dim | session | chunk | eval_batch | test_hms | test_s | peak_gpu_MiB |",
-        "| --- | --- | ---: | --- | ---: | ---: | --- | ---: | ---: |",
+        "| struct | debug_scorer | attn | dim | chunk | eval_batch | test_hms | test_s | peak_gpu_MiB |",
+        "| --- | --- | --- | ---: | ---: | ---: | --- | ---: | ---: |",
     ]
     for r in rows:
         lines.append(
-            f"| {r['struct']} | {r['transition_attn']} | {r['dim']} | {r['session_summary']} | "
+            f"| {r['struct']} | {r.get('eval_debug_scorer', 'off')} | {r['transition_attn']} | {r['dim']} | "
             f"{r['chunk']} | {r['eval_batch_size']} | {r['test_hms']} | {r['test_s']} | "
             f"{r.get('peak_gpu_mem_mib', '—')} |"
         )
@@ -309,14 +323,16 @@ def _write_zh_summary(rows: list[dict], *, partial: bool = False) -> None:
     for r in rows:
         by_chunk.setdefault(r["chunk"], []).append(r)
     lines = [
-        "# Bandung 全构造 test 墙钟（中文摘要）",
+        f"# Bandung 全构造 test 墙钟（中文摘要）{note}",
         "",
-        f"条目数：{len(rows)}；最快：**{best['test_hms']}**（{best['struct']}，chunk={best['chunk']}，batch={best['eval_batch_size']}）。",
+        f"条目数：{len(rows)}；当前最快：**{best['test_hms']}**（{best['struct']}，chunk={best['chunk']}，batch={best['eval_batch_size']}）。",
         "",
         "## 推荐（仅看速度）",
         f"- 优先 **chunk≥512**、**eval_batch_size=64**（显存够时）；本表最快行见上。",
-        f"- 结构：**{best['struct']}**（attn={best['transition_attn']}，dim={best['dim']}）通常比 win_gate 轻。",
-        "- gate vs bias：同 dim128 下以表内 test_hms 为准；Acc 未校准。",
+        "- **TS-MoE 全路径**：看 `tsmoe_lcf_*` 行；",
+        "- **无注意力序列均值×POI**：`dbg_mean_pool_dot`；",
+        "- **user×POI 点积**：`dbg_user_poi_dot`（需 user_id_emb）。",
+        "- debug 行 Acc 无意义，只比 test_hms。",
         "",
         "## 各组 test_hms",
         "",

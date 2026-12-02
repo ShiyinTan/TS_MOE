@@ -606,6 +606,15 @@ def main(argv=None):
         "--final-candidates-seed", type=int, default=0,
         help="seed for final shortlist sampling at evaluate")
     e.add_argument(
+        "--eval-debug-scorer",
+        dest="eval_debug_scorer",
+        choices=("off", "mean_pool_dot", "user_poi_dot"),
+        default="off",
+        help="eval-only fast full-test wall-clock path: mean_pool_dot = masked mean "
+             "history P-embed · POI embed; user_poi_dot = user_emb · POI embed "
+             "(needs user_id_emb in checkpoint). Acc not meaningful.",
+    )
+    e.add_argument(
         "--mc-dropout", type=int, default=0,
         help="MC-dropout logit average at eval (#46): T stochastic forwards "
              "with dropout on; 0 = off. Try 10–20 on soft10r")
