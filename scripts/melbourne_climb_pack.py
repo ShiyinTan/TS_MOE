@@ -33,6 +33,7 @@ from gpu_pack_limits import (  # noqa: E402
     scan_gpus,
 )
 from gen_mel_wave_local import ensure_wave_configs  # noqa: E402
+from packer_log_cleanup import prune_packer_logs  # noqa: E402
 from mel_climb_autonomy import (  # noqa: E402
     advance_wave_if_needed,
     effective_policy,
@@ -213,12 +214,12 @@ def main():
         limits = {g: MAX_OUR_PER_GPU_FREE for g in range(4)}
         foreign = {g: False for g in range(4)}
         free = {g: 0 for g in range(4)}
-        live: set[str] = set()
+        live_cmds: set[str] = set()
 
         with open(PACK_LOCK, "a+", encoding="utf-8") as lockf:
             fcntl.flock(lockf.fileno(), fcntl.LOCK_EX)
             try:
-                by_all, by_city, live, limits, foreign = scan_gpus(CITY)
+                by_all, by_city, live_cmds, limits, foreign = scan_gpus(CITY)
                 free = gpu_free_mib()
                 if not host_ram_ok() or not disk_ok(ROOT / "runs"):
                     pending = []
@@ -226,7 +227,7 @@ def main():
                     pending = [
                         t
                         for t in queue
-                        if not done(t) and not failed(t) and not running(t, live) and cache_ready(t)
+                        if not done(t) and not failed(t) and not running(t, live_cmds) and cache_ready(t)
                     ]
                 order = sorted(range(4), key=lambda g: (by_all[g], by_city[g], -free.get(g, 0)))
                 for g in order:
@@ -270,6 +271,17 @@ def main():
             f"free={[free.get(g, 0) for g in range(4)]} pending~={len(pending)}",
             flush=True,
         )
+        try:
+            prune_packer_logs(
+                CITY,
+                ROOT,
+                LOG,
+                PIDDIR,
+                queue,
+                is_running=lambda t, lc=live_cmds: running(t, lc),
+            )
+        except Exception as e:
+            print(f"packer_log_prune skip: {e!r}", flush=True)
 
         # Keep local harvest snapshot fresh for sparse cloud wakes (no launch needed).
         try:
@@ -316,7 +328,7 @@ def main():
                     print(f"prefetch error: {e!r}", flush=True)
                 time.sleep(5)
                 continue
-            if waiting_cache and not any(running(t, live) for t in queue):
+            if waiting_cache and not any(running(t, live_cmds) for t in queue):
                 print(f"waiting cache for {waiting_cache[:5]}…", flush=True)
 
         time.sleep(45)

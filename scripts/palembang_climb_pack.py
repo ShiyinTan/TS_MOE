@@ -34,6 +34,7 @@ from city_climb_autonomy import (  # noqa: E402
     write_harvest,
 )
 from gen_city_wave_local import ensure_wave_configs  # noqa: E402
+from packer_log_cleanup import prune_packer_logs  # noqa: E402
 
 CITY = "palembang"
 PY = os.environ.get("TSMOE_PYTHON", "/home/shiyintan/miniconda3/envs/tsmoe/bin/python")
@@ -184,16 +185,16 @@ def main() -> None:
         by_city = {g: 0 for g in range(4)}
         limits = {g: CITY_GPU_CAP for g in range(4)}
         free = {g: 0 for g in range(4)}
-        live: set[str] = set()
+        live_cmds: set[str] = set()
         with open(PACK_LOCK, "a+", encoding="utf-8") as lockf:
             fcntl.flock(lockf.fileno(), fcntl.LOCK_EX)
             try:
-                by_all, by_city, live, limits, _foreign = scan_gpus(CITY)
+                by_all, by_city, live_cmds, limits, _foreign = scan_gpus(CITY)
                 free = gpu_free_mib()
                 pending = [
                     t
                     for t in queue
-                    if not done(t) and not failed(t) and not running(t, live) and cache_ready(t)
+                    if not done(t) and not failed(t) and not running(t, live_cmds) and cache_ready(t)
                 ]
                 order = sorted(range(4), key=lambda g: (by_all[g], by_city[g], -free.get(g, 0)))
                 for g in order:
@@ -226,6 +227,17 @@ def main() -> None:
             f"pending~={len(pending)}",
             flush=True,
         )
+        try:
+            prune_packer_logs(
+                CITY,
+                ROOT,
+                LOG,
+                PIDDIR,
+                queue,
+                is_running=lambda t, lc=live_cmds: running(t, lc),
+            )
+        except Exception as e:
+            print(f"packer_log_prune skip: {e!r}", flush=True)
         summary: dict = {}
         try:
             summary = scan_wave_metrics(CITY, wave)
