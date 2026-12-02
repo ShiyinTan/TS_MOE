@@ -75,10 +75,13 @@ def prune_packer_logs(
     *,
     is_running: Callable[[str], bool],
     also_scan_orphans: bool = True,
+    require_results: bool = True,
 ) -> list[str]:
     """Delete logs for finished tags; never touch still-running jobs.
 
-    Order: (1) not running by scan + (2) pid dead + (3) results persisted.
+    Order: (1) not running by scan + (2) pid dead + (3) if ``require_results``,
+    ``results_persisted`` must hold (default packer tick). One-shot janitors may
+    set ``require_results=False`` to drop dead jobs that never wrote metrics.
     """
     removed: list[str] = []
     seen: set[str] = set()
@@ -95,7 +98,7 @@ def prune_packer_logs(
         seen.add(tag)
         if is_running(tag) or _pid_still_running(pid_dir, city, tag):
             continue
-        if not results_persisted(root, city, tag):
+        if require_results and not results_persisted(root, city, tag):
             continue
         log_path = packer_log_path(log_dir, city, tag)
         if log_path.is_file():

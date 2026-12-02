@@ -14,6 +14,9 @@ Otherwise the log is kept (in-flight, failed, or results not flushed yet).
 
 **Module:** `scripts/packer_log_cleanup.py` (`prune_packer_logs`, `results_persisted`).
 
-**Wired in:** `scripts/bandung_climb_pack.py`, `beijing_climb_pack.py`, `palembang_climb_pack.py`, `melbourne_climb_pack.py`.
+**One-shot all cities:** `python scripts/run_packer_log_cleanup.py` (default: dead/not-running only;
+`--require-results` for strict metrics gate).
+
+**Wired in:** `scripts/bandung_climb_pack.py`, `beijing_climb_pack.py`, `palembang_climb_pack.py`, `melbourne_climb_pack.py` (always `require_results=True`).
 
 Packer stdout echoes `packer_log_prune <city> removed=[…]` when anything is deleted.
